@@ -1,0 +1,16 @@
+[gitlab]
+url = "https://gitlab.example.com"
+user_id = 123
+token_env = "GITLAB_TOKEN"
+
+[llm]
+base_url = "https://llm.example.com/v1"
+model = "your-model"
+api_key_env = "LLM_API_KEY"
+
+[telegram]
+chat_id = "123456789"
+token_env = "TELEGRAM_BOT_TOKEN"
+
+[storage]
+path = "state.sqlite3"
