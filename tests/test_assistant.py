@@ -28,14 +28,15 @@ class CollectTests(unittest.TestCase):
                      web_url=ISSUE_URL, title="Task", labels=["b", "a", "b"])
         first_page = [{"system": True}] * 100
         note = dict(id=101, system=False, author={"username": "dev"}, body="Ready")
-        request.side_effect = [[issue], first_page, [note]]
+        request.side_effect = [[issue], first_page, [note], []]
         config = SimpleNamespace(gitlab_url="https://gitlab.example",
                                  gitlab_token="test-token", user_id=7)
 
         self.assertEqual(collect(config), {
-            "45": task(labels=["a", "b"], comments={"101": {"author": "dev", "body": "Ready"}}),
+            "45": task(labels=["a", "b"], comments={"101": {"author": "dev", "body": "Ready"}},
+                       merge_requests={}),
         })
-        issues_request, first_notes_request, last_notes_request = [
+        issues_request, first_notes_request, last_notes_request, related_request = [
             urlsplit(call.args[0]) for call in request.call_args_list
         ]
         self.assertEqual(issues_request.path, "/api/v4/issues")
@@ -45,6 +46,35 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(first_notes_request.path, "/api/v4/projects/9/issues/3/notes")
         self.assertEqual(last_notes_request.path, first_notes_request.path)
         self.assertEqual(parse_qs(last_notes_request.query)["page"], ["2"])
+        self.assertEqual(related_request.path, "/api/v4/projects/9/issues/3/related_merge_requests")
+
+    @patch("gitlab_assistant.provider.request")
+    def test_only_fetches_details_for_open_merge_requests_assigned_to_user(self, request):
+        issue = dict(id=45, project_id=9, iid=3, references={"full": "team/app#3"},
+                     web_url=ISSUE_URL, title="Task", labels=[])
+        eligible = dict(id=52, project_id=10, iid=4, state="opened", title="Fix",
+                        web_url=ISSUE_URL.replace("issues/3", "merge_requests/4"),
+                        assignees=[{"id": 8}, {"id": 7}])
+        related = [
+            eligible,
+            dict(eligible, id=53, state="closed"),
+            dict(eligible, id=54, state="merged"),
+            dict(eligible, id=55, assignees=[{"id": 8}], author={"id": 7},
+                 reviewers=[{"id": 7}]),
+        ]
+        request.side_effect = [[issue], [], related, {
+            "approved_by": [{"user": {"id": 6, "username": "reviewer"}}],
+        }, []]
+        config = SimpleNamespace(gitlab_url="https://gitlab.example",
+                                 gitlab_token="test-token", user_id=7)
+
+        merge_requests = collect(config)["45"]["merge_requests"]
+
+        self.assertEqual(list(merge_requests), ["52"])
+        self.assertEqual(merge_requests["52"]["approvals"], {"6": "reviewer"})
+        paths = [urlsplit(call.args[0]).path for call in request.call_args_list]
+        self.assertEqual(paths[3:], ["/api/v4/projects/10/merge_requests/4/approvals",
+                                     "/api/v4/projects/10/merge_requests/4/notes"])
 
 
 class DiffTests(unittest.TestCase):
@@ -87,6 +117,26 @@ class DiffTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_nests_new_mr_activity_under_unchanged_task(self):
+        mr = dict(reference="team/app!4", title="Fix", url="https://gitlab.example/mr/4",
+                  approvals={}, comments={})
+        updated = dict(mr, approvals={"6": "reviewer"},
+                       comments={"10": {"author": "dev", "body": "Ready"}})
+        previous = {"1": task(merge_requests={"52": mr})}
+        current = {"1": task(merge_requests={"52": updated})}
+
+        result = render(None, diff(previous, current), initial=False)
+
+        self.assertTrue(result.startswith("team/app#3 — Task\n" + ISSUE_URL))
+        self.assertIn("└── team/app!4 — Fix (открыт)", result)
+        self.assertIn("    Новый аппрув от @reviewer", result)
+        self.assertIn("    Новый комментарий от @dev", result)
+        self.assertIn("    https://gitlab.example/mr/4#note_10", result)
+        self.assertEqual(diff(current, current), [])
+        self.assertEqual(diff(current, {"1": task(merge_requests={})}), [])
+        baseline = render(None, diff({}, current), initial=True)
+        self.assertIn("    Аппрувы — @reviewer", baseline)
+
     @patch("gitlab_assistant.report.request")
     def test_passes_comment_changes_to_model(self, request):
         request.return_value = {"choices": [{"message": {"content": "  Новый комментарий.  "}}]}
